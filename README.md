@@ -1,3 +1,9 @@
+> **Engine fork for [AirPlay-Windows](https://github.com/Thomas-lab17/AirPlay-Windows)** — this is the
+> UxPlay engine library used by AirPlay-Windows, a Windows AirPlay mirror/audio receiver.
+> It tracks upstream [FDH2/UxPlay](https://github.com/FDH2/UxPlay) (currently past v1.73.6,
+> toward v1.74) plus Windows/ARM64 build fixes (arch-aware Bonjour SDK linking). The wrapper
+> builds it with `-DUSE_DNS_SD=1` against the Bonjour SDK. Upstream documentation follows below.
+>
 # UxPlay 1.74 (Experimental): AirPlay-Mirror and AirPlay-Audio server for Linux, macOS, and Unix (also runs on Windows).
 
 ### **Now developed at the GitHub site <https://github.com/FDH2/UxPlay> (where ALL user issues should be posted, and latest versions can be found).**
