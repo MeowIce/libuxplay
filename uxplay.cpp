@@ -29,8 +29,11 @@
 #include <string>
 #include <algorithm>
 #include <vector>
+#include <array>
 #include <fstream>
 #include <sstream>
+#include <iostream>
+#include <memory>
 #include <iterator>
 #include <sys/stat.h>
 #include <cstdio>
@@ -67,7 +70,6 @@
 #include "lib/raop.h"
 #include "lib/stream.h"
 #include "lib/logger.h"
-#include "lib/dnssd.h"
 #include "lib/crypto.h"
 #include "renderers/video_renderer.h"
 #include "renderers/audio_renderer.h"
@@ -77,7 +79,7 @@
 #endif
 
 
-#define VERSION "1.73.6"
+#define VERSION "1.74"
 
 #define SECOND_IN_USECS 1000000
 #define SECOND_IN_NSECS 1000000000UL
@@ -96,7 +98,8 @@
   #define DEFAULT_SRGB_FIX false
 #endif
 
-static std::string server_name = DEFAULT_NAME;
+static const char *appname = DEFAULT_NAME;
+static std::string server_name = appname;
 static bool server_name_is_utf8 = false;
 static dnssd_t *dnssd = NULL;
 static raop_t *raop = NULL;
@@ -165,6 +168,7 @@ static std::vector<std::string> allowed_clients;
 static std::vector<std::string> blocked_clients;
 static bool restrict_clients;
 static bool setup_legacy_pairing = false;
+static bool peer_to_peer = false;
 static unsigned char pin_pw = 0;  /* 0: no client access control; 1: onscreen pin ; 2: require password (same password for all clients)  3: random pw*/
 static std::string password = "";
 static guint min_password_length = MIN_PASSWORD_LENGTH;
@@ -183,7 +187,9 @@ static bool h265_support = false;
 static int n_video_renderers = 0;
 static int n_audio_renderers = 0;
 static bool hls_support = false;
-static std::string lang = "";
+static std::string lang_requested = "";
+static std::string lang_subtitles = "";
+static std::string lang_system = "";
 static std::string url = "";
 static guint gst_x11_window_id = 0;
 static guint video_eos_watch_id = 0;
@@ -224,7 +230,6 @@ static DBusConnection *dbus_connection = NULL;
 static dbus_uint32_t dbus_cookie = 0;
 static DBusPendingCall *dbus_pending = NULL;
 static bool dbus_last_message = false;
-static const char *appname = DEFAULT_NAME;
 static const char *reason_always = "mirroring client: inhibit always";
 static const char *reason_active = "actively receiving video";
 #endif
@@ -237,6 +242,27 @@ static float previous_hls_position = 0.0f;
 static HANDLE windows_power_request = INVALID_HANDLE_VALUE;
 static bool windows_power_request_active = false;
 static std::mutex windows_power_request_mutex;
+#endif
+#if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
+/* Helper function to execute a system command and capture output */
+struct PcloseDeleter {
+    void operator()(FILE* fp) const {
+        if (fp) pclose(fp);
+    }
+};
+
+static std::string execCommand(const std::string& cmd) {
+  std::array<char, 128> buffer;
+    std::string result;
+    std::unique_ptr<FILE, PcloseDeleter> pipe(popen(cmd.c_str(), "r"));
+    if (!pipe) {
+        return "";
+    }
+    while (fgets(buffer.data(), buffer.size(), pipe.get()) != nullptr) {
+        result += buffer.data();
+    }
+    return result;
+}
 #endif
 /* logging */
 
@@ -1062,11 +1088,13 @@ static void print_info (char *name) {
     printf("          n=1,2,.. format = H264/5, ALAC/AAC. Default fn=\"recording\"\n");
     printf("-hls [v]  Support HTTP Live Streaming (HLS), Youtube app video only: \n");
     printf("          v = 2 or 3 (default 3) optionally selects video player version\n");
-    printf("-lang xx  HLS language preferences (\"fr:es:..\", overrides $LANGUAGE)\n");
-    printf("-lang     (or -lang 0): play undubbed HLS version (overrides $LANGUAGE)\n");
+    printf("-lang ... Ranked HLS language preferences (\"fr:pt-BR:..\");\" \" = none\n");
+    printf("-slang ...Ranked HLS subtitle language preferences (overrides -lang)\n");
     printf("-scrsv n  Screensaver override n: 0=off 1=on while displaying video 2=always on\n");
     printf("-pin[xxxx]Use a 4-digit pin code to control client access (default: no)\n");
     printf("          default pin is random: optionally use fixed pin xxxx\n");
+    printf("-p2p      Advertise and accept AirPlay over Apple peer-to-peer (macOS only)\n");
+    printf("          uses a one-time pin; makes UxPlay visible to nearby Apple devices\n");
     printf("-reg [fn] Keep a register in $HOME/.uxplay.register to verify returning\n");
     printf("          client pin-registration; (option: use file \"fn\" for this)\n");
     printf("-pw [pwd] Require use of password to control client access;\n");
@@ -1271,24 +1299,27 @@ static bool get_videorotate (const char *str, videoflip_t *videoflip) {
 }
 
 static void append_hostname(std::string &server_name) {
+    std::string hostname;
 #ifdef _WIN32   /*modification for compilation on Windows */
     char buffer[256] = "";
     unsigned long size = sizeof(buffer);
     if (GetComputerNameA(buffer, &size)) {
-        std::string name = server_name;
-        name.append("@");
-        name.append(buffer);
-        server_name = name;
+        hostname.append(buffer);
     }
 #else
     struct utsname buf;
     if (!uname(&buf)) {
-        std::string name = server_name;
-        name.append("@");
-        name.append(buf.nodename);
-        server_name = name;
+        hostname.append(buf.nodename);
     }
 #endif
+    /* remove any ".local" suffix (causes namespace problem on macOS when using a custom mDNSResponder)*/
+    std::string dot_local = ".local";
+    size_t pos = hostname.find(dot_local);
+    if (pos != std::string::npos) {
+        hostname.erase(pos);
+    }
+    server_name.append("@");
+    server_name.append(hostname);
 }
 
 bool is_utf8(const char *string, bool *is_printable_ascii) {
@@ -1753,11 +1784,35 @@ static void parse_arguments (int argc, char *argv[]) {
             if (i < argc - 1 && *argv[i+1] != '-') {
                 unsigned int n = 9999;
                 if (!get_value(argv[++i], &n)) {
-                    fprintf(stderr, "invalid \"-pin %s\"; -pin nnnn : max nnnn=9999, (4 digits)\n", argv[i]);
+                    fprintf(stderr, "invalid \"-pin %s\"; -pin nnnn : nnnn range [0001:9999], (4 digits)\n", argv[i]);
                     exit(1);
                 }
                 pin = n + 10000;
             }
+        } else if (arg == "-p2p") {
+#if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
+            LOGI("macOS  point-to-point Airplay settings are in System Settings->General->AirDrop & Continuity->AirPlay->AirPlayReceiver"); 
+	    std::string command  = "defaults -currentHost read com.apple.controlcenter AirplayReceiverEnabled 2>/dev/null";
+            std::string output = execCommand(command.c_str());
+            output.erase(output.find_last_not_of(" \n\r\t") + 1);
+            if (output == "1" || output == "true") {
+	        LOGI(" macOS host reported AirplayReceiverEnabled is true");
+                peer_to_peer = true;
+                setup_legacy_pairing = true;
+                pin_pw = 1;
+	    } else {
+		if (output == "0" || output == "false") {
+                    LOGE(" macOS host reported AirplayReceiverEnabled was not true");
+		} else {
+                    LOGE(" macOS host did not report a value for AirplayReceiverEnabled; try switching AirPlay Receiver off then on");
+		}
+		exit(1);
+	    }
+#else
+	    fprintf(stderr, "invalid: the \"-p2p\" option is only available on macOS hosts with UxPlay compiled to use Bonjour services\n");      
+            exit(1);
+#endif
+	    
 	} else if (arg == "-reg") {
             registration_list = true;
             pairing_register.erase();
@@ -1767,7 +1822,7 @@ static void parse_arguments (int argc, char *argv[]) {
                 if (!file_has_write_access(fn)) {
                     fprintf(stderr, "%s cannot be written to:\noption \"-reg <fn>\" must be to a file with write access\n", fn);
                     exit(1);
-                }   
+      }   
             }
         } else if (arg == "-key") {
             keyfile.erase();
@@ -1873,10 +1928,17 @@ static void parse_arguments (int argc, char *argv[]) {
                 playbin_version = (guint) n;
             }
         } else if (arg == "-lang") {
-            lang.erase();
+            lang_requested.erase();
             if (i < argc - 1 && *argv[i+1] != '-') {
-                lang = argv[++i];
+                lang_requested = argv[++i];
             }
+            lang_requested.erase(std::remove(lang_requested.begin(), lang_requested.end(), ' '), lang_requested.end());
+        } else if (arg == "-slang") {
+            lang_subtitles.erase();
+            if (i < argc - 1 && *argv[i+1] != '-') {
+                lang_subtitles = argv[++i];
+            }
+            lang_subtitles.erase(std::remove(lang_subtitles.begin(), lang_subtitles.end(), ' '), lang_subtitles.end()); 
         } else if (arg == "-h265") {
             h265_support = true;
         } else if (arg == "-nofreeze") {
@@ -2057,23 +2119,14 @@ static int parse_dmap_header(const unsigned char *metadata, char *tag, int *len)
 
 static int register_dnssd() {
     int dnssd_error;
+    int dnssd_type = 0;
     uint64_t features;
     
     dnssd_error = dnssd_register_raop(dnssd, raop_port);
     if (dnssd_error) {
         if (ble_filename.empty()) {
-            if (dnssd_error == -65537) {
-                LOGE("No DNS-SD Server found (DNSServiceRegister call returned kDNSServiceErr_Unknown)");
-            } else if (dnssd_error == -65548) {
-                LOGE("DNSServiceRegister call returned kDNSServiceErr_NameConflict");
-                LOGI("Is another instance of %s running with the same DeviceID (MAC address) or using same network ports?",
-                     DEFAULT_NAME);
-                LOGI("Use options -m ... and -p ... to allow multiple instances of %s to run concurrently", DEFAULT_NAME); 
-            } else {
-                LOGE("dnssd_register_raop failed with error code %d\n"
-                     "mDNS Error codes are in range FFFE FF00 (-65792) to FFFE FFFF (-65537) "
-                     "(see Apple's dns_sd.h)", dnssd_error);
-            }
+            LOGE("dnssd_register_raop failed with error code %d", dnssd_error);
+            dnssd_error_text(&dnssd_error, appname);
             return -3;
         } else {
             LOGI("dnssd_register_raop failed: ignoring because Bluetooth LE service discovery may be available");
@@ -2083,9 +2136,8 @@ static int register_dnssd() {
     dnssd_error = dnssd_register_airplay(dnssd, airplay_port);
     if (dnssd_error) {
         if (ble_filename.empty()) {
-            LOGE("dnssd_register_airplay failed with error code %d\n"
-                 "mDNS Error codes are in range FFFE FF00 (-65792) to FFFE FFFF (-65537) "
-                 "(see Apple's dns_sd.h)", dnssd_error);
+            LOGE("dnssd_register_airplay failed with error code %d", dnssd_error);
+            dnssd_error_text(&dnssd_error, appname);
             return -4;
         } else {
             LOGI("dnssd_register_airplay failed: ignoring because Bluetooth LE service discovery may be available");   
@@ -2121,17 +2173,22 @@ static int start_dnssd(std::vector<char> hw_addr, std::string name) {
         return 2;
     }
     /* pin_pw controls client access
-      pin_pw  = 1: client must enter pin displayed onscreen (first access only)
+       pin_pw = 1: client must enter pin displayed onscreen (first access only, remembered by client, coupled to UxPlay's deviceID)
               = 2: client must enter password (same password for all clients)
-              = 3: client must enter randoe 4-digit password displayed like an  onscreen pin (every access)
-              = 0:  no access control
+              = 3: client must enter randomly selected 4-digit password displayed like an on-screen pin (every access)
+              = 0: no access control
     */
-    dnssd = dnssd_init(name.c_str(), strlen(name.c_str()), hw_addr.data(), hw_addr.size(), &dnssd_error, pin_pw);
+    dnssd = dnssd_init(name.c_str(), strlen(name.c_str()), hw_addr.data(), hw_addr.size(), pin_pw, &dnssd_error);
     if (dnssd_error) {
         LOGE("Could not initialize dnssd library!: error %d", dnssd_error);
         return 1;
     }
 
+#if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
+    /* support for p2p (macOS only) */
+    dnssd_set_peer_to_peer(dnssd, (int) peer_to_peer);
+#endif
+    
     /* after dnssd starts, reset the default feature set here 
      * (overwrites features set in dnssdint.h)
      * default: FEATURES_1 = 0x5A7FFEE6, FEATURES_2 = 0 */
@@ -2583,6 +2640,7 @@ extern "C" void audio_set_volume (void *cls, float volume) {
         gst_volume = pow(10.0, 0.05*db);
     }
     audio_renderer_set_volume(gst_volume);
+    video_renderer_hls_set_volume(gst_volume);
 }
 
 extern "C" void audio_get_format (void *cls, unsigned char *ct, unsigned short *spf, bool *usingScreen, bool *isMedia, uint64_t *audioFormat) {
@@ -3042,6 +3100,11 @@ int start_uxplay (int argc, char *argv[]) {
     std::string config_file = "";
 
 #ifdef _WIN32
+    /* initialise Windows kernel qpc frequency for recv timestamping */
+    ntp_global_init();
+#endif
+
+#ifdef _WIN32
     if (!SetConsoleCtrlHandler(CtrlHandler, TRUE)) {
         LOGE("Could not set control handler");
         exit(1);
@@ -3065,13 +3128,7 @@ int start_uxplay (int argc, char *argv[]) {
     if (!getenv("AVAHI_COMPAT_NOWARN")) putenv(avahi_compat_nowarn);
 #endif
 
-    /* for HLS video language preferences */
-    char *lang_env = getenv("LANGUAGE");
-    if (lang_env && strlen(lang_env)) {
-        lang.erase();
-        lang = lang_env;
-    }
-    
+
     char *rcfile = NULL;
     /* see if option -rc was given */
     for (int i = 1; i < argc ; i++) {
@@ -3100,12 +3157,45 @@ int start_uxplay (int argc, char *argv[]) {
     }
     parse_arguments (argc, argv);
 
+#if !defined(__APPLE__) || !defined(UXPLAY_HAVE_APPLE_P2P)
+    if (peer_to_peer) {
+        fprintf(stderr, "option -p2p requires macOS and the Apple Bonjour DNS-SD backend\n");
+        exit(1);
+    }
+#endif
+    
     log_level = (debug_log ? LOGGER_DEBUG_DATA : LOGGER_INFO);
     if (debug_log && suppress_packet_debug_data) {
         log_level = LOGGER_DEBUG;
     }
+    if (hls_support) {
+        /* get system language choice(s) */
+        char *lang_env = getenv("LANGUAGE");
+        if (lang_env && strlen(lang_env)) {
+            lang_system.erase();
+            lang_system = lang_env;
+        }
+        if (lang_system.empty()) {
+            lang_env = getenv("LC_ALL");
+            if (!(lang_env && strlen(lang_env))) {
+                lang_env = getenv("LC_MESSAGES");
+            }
+            if (!(lang_env && strlen(lang_env))) {
+                lang_env = getenv("LANG");
+            }
+            if (lang_env && strlen(lang_env)) {
+                lang_system.erase();
+                lang_system = lang_env;
+                size_t pos = lang_system.find('.');
+                if (pos != std::string::npos) {
+                    lang_system.erase(pos);
+                }
+                std::replace(lang_system.begin(), lang_system.end(), '_', '-');
+            }
+        }
+        g_assert(!lang_system.empty());
+    }
 
-    
 #ifdef _WIN32    /*  use utf-8 terminal output; don't buffer stdout in WIN32 when debug_log = false */
     SetConsoleOutputCP(CP_UTF8);
     if (!debug_log) {
@@ -3386,10 +3476,10 @@ int start_uxplay (int argc, char *argv[]) {
         cleanup();
     }
 
-    if (lang.length() > 1) {
-        raop_set_lang(raop, lang.c_str());
+    if (hls_support) {
+        raop_set_lang(raop, lang_requested.c_str(), lang_subtitles.c_str(), lang_system.c_str());
     }
-    
+
 #define PID_MAX 4194304 // 2^22
     if (ble_filename.length()) {
 #ifdef _WIN32
