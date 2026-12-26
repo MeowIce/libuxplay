@@ -53,6 +53,7 @@ struct raop_rtp_s {
     uint32_t rtp_sync;
     uint64_t client_ntp_sync;
     bool initial_sync;
+    bool audio_running;
 
     // Transmission Stats, could be used if a playout buffer is needed
     // float interarrival_jitter; // As defined by RTP RFC 3550, Section 6.4.1
@@ -290,6 +291,16 @@ raop_rtp_init_sockets(raop_rtp_t *raop_rtp, int use_ipv6)
     return -1;
 }
 
+static void
+raop_rtp_set_audio_running(raop_rtp_t *raop_rtp, bool running)
+{
+    if (raop_rtp->audio_running == running) return;
+    raop_rtp->audio_running = running;
+    if (raop_rtp->callbacks.audio_running) {
+        raop_rtp->callbacks.audio_running(raop_rtp->callbacks.cls, running);
+    }
+}
+
 static int
 raop_rtp_process_events(raop_rtp_t *raop_rtp, void *cb_data)
 {
@@ -347,6 +358,7 @@ raop_rtp_process_events(raop_rtp_t *raop_rtp, void *cb_data)
 
     /* Handle flush if requested */
     if (flush != NO_FLUSH) {
+        raop_rtp_set_audio_running(raop_rtp, false);
         if (raop_rtp->callbacks.audio_flush) {
             raop_rtp->callbacks.audio_flush(raop_rtp->callbacks.cls);
         }
@@ -660,6 +672,7 @@ raop_rtp_thread_udp(void *arg)
                                    (double) audio_data.ntp_time_remote /SEC, rtp_timestamp, seqnum, type, payload_size);
                     }
 
+                    raop_rtp_set_audio_running(raop_rtp, true);
                     raop_rtp->callbacks.audio_process(raop_rtp->callbacks.cls, raop_rtp->ntp, &audio_data);
                     free(payload);
                 }
@@ -671,6 +684,8 @@ raop_rtp_thread_udp(void *arg)
             }
         }
     }
+
+    raop_rtp_set_audio_running(raop_rtp, false);
 
     // Ensure running reflects the actual state
     MUTEX_LOCK(raop_rtp->run_mutex);

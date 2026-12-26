@@ -1256,8 +1256,11 @@ followed by a list, any previous language selection is removed.
 **-slang \[list\]**. Similar to `-lang`, but specifies language preferences for subtitle languages.
 (If not present, preferences specified by  `-lang ...` will be used.)
 
-**-scrsv n**. (since 1.73) (So far, only implemented
-on Linux/*BSD systems using D-Bus). Inhibit the screensaver in the
+**-scrsv n**. On Windows, keep the display and PC awake during mirroring and
+media playback, including audio-only streams (`1`, the default). Set `0` to
+leave idle timeouts unchanged or `2` to stay awake even when idle.
+
+On Linux/*BSD systems using D-Bus, inhibit the screensaver in the
 absence of keyboard input (e.g., while watching video), using the
 org.freedesktop.ScreenSaver D-Bus service:
 n = 0: (off) n= 1 (on during video activity) n=2 (always on).

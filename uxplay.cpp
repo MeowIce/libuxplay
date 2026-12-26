@@ -217,8 +217,11 @@ static GMainLoop *gmainloop = NULL;
 static bool mux_to_file = false;
 static std::string mux_filename = "recording";
 
-//Support for D-Bus-based screensaver inhibition (org.freedesktop.ScreenSaver) 
+#ifdef _WIN32
+static unsigned int scrsv = 1; // Explicit -scrsv in the config file or arguments overrides this.
+#else
 static unsigned int scrsv = 0;
+#endif
 #ifdef DBUS 
 /* these strings can be changed at startup if a non-conforming Desktop Environmemt is detected */
 static std::string dbus_service = "org.freedesktop.ScreenSaver";
@@ -240,7 +243,10 @@ static float previous_hls_position = 0.0f;
 
 #ifdef _WIN32
 static HANDLE windows_power_request = INVALID_HANDLE_VALUE;
-static bool windows_power_request_active = false;
+static bool windows_display_required = false;
+static bool windows_system_required = false;
+enum WindowsStream { MIRROR = 1, AUDIO = 2, HLS = 4 };
+static unsigned int windows_active_streams = 0;
 static std::mutex windows_power_request_mutex;
 #endif
 #if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
@@ -361,72 +367,59 @@ static void dbus_screensaver_inhibiter(bool inhibit) {
 #endif
 
 #ifdef _WIN32
-static bool windows_screensaver_request_init() {
-    std::lock_guard<std::mutex> lock(windows_power_request_mutex);
-    if (windows_power_request != INVALID_HANDLE_VALUE) {
-        return true;
+// PowerSetRequest increments a count. Only change requests on state transitions,
+// and remember each successful call independently if Windows rejects the other.
+static void windows_update_request(POWER_REQUEST_TYPE type, bool &held, bool required) {
+    if (held == required) return;
+    BOOL ok = required ? PowerSetRequest(windows_power_request, type)
+                       : PowerClearRequest(windows_power_request, type);
+    if (ok) {
+        held = required;
+    } else {
+        LOGE("Unable to %s Windows %s power request (error %lu)", required ? "set" : "clear",
+             type == PowerRequestDisplayRequired ? "display" : "system", GetLastError());
     }
+}
 
-    static wchar_t reason[] = L"UxPlay is displaying video";
+static void windows_update_requests(bool required) {
+    windows_update_request(PowerRequestSystemRequired, windows_system_required, required);
+    windows_update_request(PowerRequestDisplayRequired, windows_display_required, required);
+}
+
+static bool windows_screensaver_request_init() {
+    if (!scrsv) return true;
+    std::lock_guard<std::mutex> lock(windows_power_request_mutex);
+    static wchar_t reason[] = L"UxPlay is receiving AirPlay media";
     REASON_CONTEXT context = {};
     context.Version = POWER_REQUEST_CONTEXT_VERSION;
     context.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
     context.Reason.SimpleReasonString = reason;
-
     windows_power_request = PowerCreateRequest(&context);
     if (windows_power_request == INVALID_HANDLE_VALUE) {
-        LOGE("Unable to create Windows display power request (error %lu)",
-             static_cast<unsigned long>(GetLastError()));
+        LOGE("Unable to create Windows power request (error %lu)", GetLastError());
         return false;
     }
+    if (scrsv == 2) windows_update_requests(true);
     return true;
 }
 
-static bool windows_screensaver_inhibiter(bool inhibit) {
+static void windows_stream_running(WindowsStream stream, bool running) {
+    if (scrsv != 1) return;
     std::lock_guard<std::mutex> lock(windows_power_request_mutex);
-    if (windows_power_request == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-    if (windows_power_request_active == inhibit) {
-        return true;
-    }
-
-    BOOL success = inhibit
-        ? PowerSetRequest(windows_power_request, PowerRequestDisplayRequired)
-        : PowerClearRequest(windows_power_request, PowerRequestDisplayRequired);
-    if (!success) {
-        LOGE("Unable to %s Windows display power request (error %lu)",
-             inhibit ? "set" : "clear",
-             static_cast<unsigned long>(GetLastError()));
-        return false;
-    }
-
-    windows_power_request_active = inhibit;
-    LOGD("screen_saver: Windows display power request %s",
-         inhibit ? "active" : "released");
-    return true;
-}
-
-static bool windows_screensaver_is_inhibited() {
-    std::lock_guard<std::mutex> lock(windows_power_request_mutex);
-    return windows_power_request_active;
+    if (windows_power_request == INVALID_HANDLE_VALUE) return;
+    if (running) windows_active_streams |= stream;
+    else windows_active_streams &= ~stream;
+    windows_update_requests(windows_active_streams != 0);
 }
 
 static void windows_screensaver_request_destroy() {
     std::lock_guard<std::mutex> lock(windows_power_request_mutex);
-    if (windows_power_request == INVALID_HANDLE_VALUE) {
-        return;
-    }
-
-    if (windows_power_request_active) {
-        if (!PowerClearRequest(windows_power_request, PowerRequestDisplayRequired)) {
-            LOGE("Unable to clear Windows display power request during shutdown (error %lu)",
-                 static_cast<unsigned long>(GetLastError()));
-        }
-        windows_power_request_active = false;
-    }
+    if (windows_power_request == INVALID_HANDLE_VALUE) return;
+    windows_update_requests(false);
     CloseHandle(windows_power_request);
     windows_power_request = INVALID_HANDLE_VALUE;
+    windows_active_streams = 0;
+    windows_system_required = windows_display_required = false;
 }
 #endif
 
@@ -901,6 +894,9 @@ static void main_loop()  {
     guint sighup_watch_id = g_unix_signal_add(SIGHUP, (GSourceFunc) sigint_callback, (gpointer) loop);
 #endif
     g_main_loop_run(loop);
+#ifdef _WIN32
+    windows_stream_running(HLS, false);
+#endif
 
 #ifdef _WIN32
     gmainloop = NULL;
@@ -1090,7 +1086,11 @@ static void print_info (char *name) {
     printf("          v = 2 or 3 (default 3) optionally selects video player version\n");
     printf("-lang ... Ranked HLS language preferences (\"fr:pt-BR:..\");\" \" = none\n");
     printf("-slang ...Ranked HLS subtitle language preferences (overrides -lang)\n");
+#ifdef _WIN32
+    printf("-scrsv n  Keep display and system awake: 0=off 1=during playback (default) 2=always\n");
+#else
     printf("-scrsv n  Screensaver override n: 0=off 1=on while displaying video 2=always on\n");
+#endif
     printf("-pin[xxxx]Use a 4-digit pin code to control client access (default: no)\n");
     printf("          default pin is random: optionally use fixed pin xxxx\n");
     printf("-p2p      Advertise and accept AirPlay over Apple peer-to-peer (macOS only)\n");
@@ -2563,8 +2563,14 @@ extern "C" void mirror_video_running  (void *cls, bool is_running) {
 #ifdef DBUS
     dbus_screensaver_inhibiter(is_running);
 #elif defined(_WIN32)
-    windows_screensaver_inhibiter(is_running);
+    if (use_video) windows_stream_running(MIRROR, is_running);
 #endif
+}
+#endif
+
+#ifdef _WIN32
+static void audio_running(void *cls, bool is_running) {
+    if (use_audio) windows_stream_running(AUDIO, is_running);
 }
 #endif
 
@@ -2835,6 +2841,9 @@ extern "C" float on_video_playlist_remove (void *cls) {
 
  extern "C" void on_video_stop(void *cls) {
     LOGI("**************************on_video_stop\n");
+#ifdef _WIN32
+    windows_stream_running(HLS, false);
+#endif
     video_renderer_hls_ready();
  }
 
@@ -2852,25 +2861,15 @@ extern "C" void on_video_acquire_playback_info (void *cls, playback_info_t *play
     /*  this seems to be  called every second for first 900 secs (15 mins?) of HLS video, and subsequently
 	at 30 second intervals (use it to signal HLS video activity to the screensaver inhibitor) */
     if (scrsv == 1) {
-        bool screensaver_is_inhibited = false;
 #ifdef DBUS
-        screensaver_is_inhibited = dbus_last_message;
-#elif defined(_WIN32)
-        screensaver_is_inhibited = windows_screensaver_is_inhibited();
-#endif
-        if (playback_info->position > previous_hls_position && !screensaver_is_inhibited) {
-#ifdef DBUS
+        if (playback_info->position > previous_hls_position && !dbus_last_message) {
             dbus_screensaver_inhibiter(true);
-#elif defined(_WIN32)
-            windows_screensaver_inhibiter(true);
-#endif
-        } else if (playback_info->position == previous_hls_position && screensaver_is_inhibited) {
-#ifdef DBUS
+        } else if (playback_info->position == previous_hls_position && dbus_last_message) {
             dbus_screensaver_inhibiter(false);
-#elif defined(_WIN32)
-            windows_screensaver_inhibiter(false);
-#endif
         }
+#elif defined(_WIN32)
+        windows_stream_running(HLS, still_playing && playback_info->position > previous_hls_position);
+#endif
         previous_hls_position = playback_info->position;
     }
 #endif
@@ -2933,6 +2932,9 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3], 
     raop_cbs.video_set_codec = video_set_codec;
 #if defined(DBUS) || defined(_WIN32)
     raop_cbs.mirror_video_running = mirror_video_running;
+#endif
+#ifdef _WIN32
+    raop_cbs.audio_running = audio_running;
 #endif
     raop_cbs.on_video_play = on_video_play;
     raop_cbs.on_video_scrub = on_video_scrub;
@@ -3256,23 +3258,7 @@ int start_uxplay (int argc, char *argv[]) {
     }
 #endif
 #ifdef _WIN32
-    if (scrsv && !use_video) {
-        LOGI("-scrsv = %d will be ignored, as no video will be rendered", scrsv);
-        scrsv = 0;
-    }
-    if (scrsv) {
-        if (!windows_screensaver_request_init()) {
-            LOGW("Windows screensaver inhibition will not be active");
-            scrsv = 0;
-        } else {
-            LOGI("Will use Windows display power requests to inhibit the screensaver %s",
-                 (scrsv == 1 ? "while displaying mirrored or streamed video" : "always"));
-            if (scrsv == 2 && !windows_screensaver_inhibiter(true)) {
-                LOGW("Windows screensaver inhibition will not be active");
-                scrsv = 0;
-            }
-        }
-    }
+    if (!windows_screensaver_request_init()) scrsv = 0;
 #endif
     if (audiosink == "0") {
         use_audio = false;
