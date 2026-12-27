@@ -73,6 +73,7 @@ int video_renderer_cycle ();
 bool video_renderer_is_paused();
 bool video_renderer_eos_watch();
 uint64_t  video_renderer_render_buffer (unsigned char* data, int *data_len, int *nal_count, uint64_t *ntp_time);
+bool video_renderer_is_coverart(void);
 void video_renderer_display_jpeg(const void *data, int *data_len);
 void video_renderer_flush ();
 unsigned int video_renderer_listen(void *loop, int id);

@@ -153,6 +153,7 @@ raop_rtp_mirror_t *raop_rtp_mirror_init(logger_t *logger, raop_callbacks_t *call
         return NULL;
     }
     if (raop_rtp_mirror_parse_remote(raop_rtp_mirror, remote, remotelen) < 0) {
+        mirror_buffer_destroy(raop_rtp_mirror->buffer);
         free(raop_rtp_mirror);
         return NULL;
     }
@@ -168,6 +169,13 @@ void
 raop_rtp_mirror_init_aes(raop_rtp_mirror_t *raop_rtp_mirror, uint64_t *streamConnectionID)
 {
     mirror_buffer_init_aes(raop_rtp_mirror->buffer, streamConnectionID);
+}
+
+static void close_mirror_stream(raop_rtp_mirror_t *mirror, int fd) {
+    CLOSESOCKET(fd);
+    if (mirror->callbacks.mirror_video_running) {
+        mirror->callbacks.mirror_video_running(mirror->callbacks.cls, false);
+    }
 }
 
 #define RAOP_PACKET_LEN 32768
@@ -253,7 +261,7 @@ raop_rtp_mirror_thread(void *arg)
                 break;
             }
 
-            // We're calling recv for a certain amount of data, so we need a timeout
+#ifndef _WIN32
             struct timeval tv;
             tv.tv_sec = 0;
             tv.tv_usec = 5000;
@@ -261,7 +269,23 @@ raop_rtp_mirror_thread(void *arg)
                 int sock_err = SOCKET_GET_ERROR();
                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
                            "raop_rtp_mirror could not set stream socket timeout %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-                break;
+                CLOSESOCKET(stream_fd);
+                stream_fd = -1;
+                continue;
+            }
+#else
+            u_long nonblocking = 1;
+            if (ioctlsocket(stream_fd, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+                int sock_err = SOCKET_GET_ERROR();
+                logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                           "raop_rtp_mirror could not set stream socket nonblocking %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+                CLOSESOCKET(stream_fd);
+                stream_fd = -1;
+                continue;
+            }
+#endif
+            if (raop_rtp_mirror->callbacks.mirror_video_running) {
+                raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, true);
             }
 
             int option = 1;
@@ -307,7 +331,7 @@ raop_rtp_mirror_thread(void *arg)
             if (payload == NULL && ret == 0) {
                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
                            "raop_rtp_mirror tcp socket was closed by client (recv returned 0); got %d bytes of 128 byte header",readstart);
-                FD_CLR(stream_fd, &rfds);
+                close_mirror_stream(raop_rtp_mirror, stream_fd);
                 stream_fd = -1;
                 continue;
             } else if (payload == NULL && ret == -1) {
@@ -315,7 +339,7 @@ raop_rtp_mirror_thread(void *arg)
                 if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
                            "raop_rtp_mirror error  in header recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-                if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;; 
+                if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
                 break;
             }
 
@@ -392,13 +416,17 @@ raop_rtp_mirror_thread(void *arg)
             }
 
             if (ret == 0) {
-                logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror tcp socket was closed by client (recv returned 0)");
-                break;
+                logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror tcp socket was closed by client (recv returned 0)");
+                close_mirror_stream(raop_rtp_mirror, stream_fd);
+                stream_fd = -1;
+                free(payload);
+                payload = NULL;
+                continue;
             } else if (ret == -1) {
                 int sock_err = SOCKET_GET_ERROR();
                 if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror error in recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-                if (errno == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
+                if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
                 break;
             }
 
@@ -902,27 +930,16 @@ raop_rtp_mirror_thread(void *arg)
         free(payload);
     }
     /* Close the stream file descriptor */
-    if (stream_fd != -1) {
-        CLOSESOCKET(stream_fd);
-    }
+    if (stream_fd != -1) close_mirror_stream(raop_rtp_mirror, stream_fd);
 
     // Ensure running reflects the actual state
     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
     raop_rtp_mirror->running = false;
     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
-    if (raop_rtp_mirror->callbacks.mirror_video_running) {
-        raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, false);
-    }
-
     logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror exiting TCP thread");
-    if (conn_reset&& raop_rtp_mirror->callbacks.conn_reset) {
-        raop_rtp_mirror->callbacks.conn_reset(raop_rtp_mirror->callbacks.cls, 1);
-    }
-
-    if (unsupported_codec) {
-        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
-        raop_rtp_mirror_stop(raop_rtp_mirror);
-        raop_rtp_mirror->callbacks.video_reset(raop_rtp_mirror->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
+    if ((conn_reset || unsupported_codec) && raop_rtp_mirror->callbacks.conn_reset) {
+        // Let the owner join all producers before replacing a failed pipeline.
+        raop_rtp_mirror->callbacks.conn_reset(raop_rtp_mirror->callbacks.cls, conn_reset ? 1 : 0);
     }
 
     return 0;
@@ -970,7 +987,7 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
     raop_rtp_mirror->show_client_FPS_data = show_client_FPS_data;
 
     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
-    if (raop_rtp_mirror->running || !raop_rtp_mirror->joined) {
+    if (raop_rtp_mirror->running || raop_rtp_mirror->joined != 1) {
         MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
         return;
     }
@@ -982,6 +999,7 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
      
     raop_rtp_mirror->mirror_data_lport = *mirror_data_lport;
     if (raop_rtp_mirror_init_socket(raop_rtp_mirror, use_ipv6) < 0) {
+        *mirror_data_lport = 0;
         logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror initializing socket failed");
         MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
         return;
@@ -991,28 +1009,30 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
     /* Create the thread and initialize running values */
     raop_rtp_mirror->running = 1;
     raop_rtp_mirror->joined = 0;
-    if (raop_rtp_mirror->callbacks.mirror_video_running) {
-        raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, true);
-    }
-
     THREAD_CREATE(raop_rtp_mirror->thread_mirror, raop_rtp_mirror_thread, raop_rtp_mirror);
+    if (!raop_rtp_mirror->thread_mirror) {
+        *mirror_data_lport = 0;
+        raop_rtp_mirror->running = 0;
+        raop_rtp_mirror->joined = 1;
+        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
+        raop_rtp_mirror->mirror_data_sock = -1;
+        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror could not create thread");
+    }
     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
 }
 
 void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
     assert(raop_rtp_mirror);
 
-    /* Check that we are running and thread is not
-     * joined (should never be while still running) */
     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
-    if (!raop_rtp_mirror->running || raop_rtp_mirror->joined) {
+    if (raop_rtp_mirror->joined || pthread_equal(pthread_self(), raop_rtp_mirror->thread_mirror)) {
         MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
         return;
     }
+    raop_rtp_mirror->joined = THREAD_JOINING;
     raop_rtp_mirror->running = 0;
     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
 
-    /* Join the thread */
     THREAD_JOIN(raop_rtp_mirror->thread_mirror);
 
     if (raop_rtp_mirror->mirror_data_sock != -1) {

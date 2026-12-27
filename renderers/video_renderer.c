@@ -610,12 +610,16 @@ int video_renderer_cycle() {
     return 0;
 }
 
+bool video_renderer_is_coverart(void) {
+    return renderer && renderer->codec == jpeg;
+}
+
 void video_renderer_display_jpeg(const void *data, int *data_len) {
     GstBuffer *buffer = NULL;
     if (type_jpeg == -1) {
         return;
     }
-    if (renderer && !strcmp(renderer->codec, jpeg)) {
+    if (video_renderer_is_coverart()) {
         buffer = gst_buffer_new_allocate(NULL, *data_len, NULL);
 	g_assert(buffer != NULL);
         gst_buffer_fill(buffer, 0, data, *data_len);
@@ -1205,7 +1209,9 @@ void video_renderer_seek(float position) {
 
 unsigned int video_renderer_listen(void *loop, int id) {
     g_assert(id >= 0 && id < n_renderers);
-    g_assert (renderer_type[id] && renderer_type[id]->bus);
+    // A client may have selected its codec before this loop attached the watches.
+    if (!renderer_type[id]) return 0;
+    g_assert(renderer_type[id]->bus);
     return (unsigned int) gst_bus_add_watch(renderer_type[id]->bus,(GstBusFunc)
                                             gstreamer_video_pipeline_bus_callback, (gpointer) loop);    
 }

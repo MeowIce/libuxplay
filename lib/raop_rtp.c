@@ -172,6 +172,7 @@ raop_rtp_init(logger_t *logger, raop_callbacks_t *callbacks, raop_ntp_t *ntp, co
         return NULL;
     }
     if (raop_rtp_parse_remote(raop_rtp, remote, remotelen) < 0) {
+        raop_buffer_destroy(raop_rtp->buffer);
         free(raop_rtp);
         return NULL;
     }
@@ -701,6 +702,20 @@ raop_rtp_thread_udp(void *arg)
     return 0;
 }
 
+static void raop_rtp_close_sockets(raop_rtp_t *raop_rtp) {
+    if (raop_rtp->csock != -1) {
+        CLOSESOCKET(raop_rtp->csock);
+        raop_rtp->csock = -1;
+    }
+    if (raop_rtp->rtp_session_dsock) {
+        kernel_timestamp_session_destroy(raop_rtp->rtp_session_dsock);
+        raop_rtp->rtp_session_dsock = NULL;
+    } else if (raop_rtp->dsock != -1) {
+        CLOSESOCKET(raop_rtp->dsock);
+    }
+    raop_rtp->dsock = -1;
+}
+
 // Start rtp service, using two udp ports
 void
 raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsigned short *control_lport,
@@ -712,7 +727,7 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     assert(raop_rtp);
 
     MUTEX_LOCK(raop_rtp->run_mutex);
-    if (raop_rtp->running || !raop_rtp->joined) {
+    if (raop_rtp->running || raop_rtp->joined != 1) {
         MUTEX_UNLOCK(raop_rtp->run_mutex);
         return;
     }
@@ -729,6 +744,7 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     }
     //use_ipv6 = 0;
     if (raop_rtp_init_sockets(raop_rtp, use_ipv6) < 0) {
+        *control_lport = *data_lport = 0;
         logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp initializing sockets failed");
         MUTEX_UNLOCK(raop_rtp->run_mutex);
         return;
@@ -740,6 +756,13 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     raop_rtp->joined = 0;
 
     THREAD_CREATE(raop_rtp->thread, raop_rtp_thread_udp, raop_rtp);
+    if (!raop_rtp->thread) {
+        raop_rtp->running = 0;
+        raop_rtp->joined = 1;
+        *control_lport = *data_lport = 0;
+        raop_rtp_close_sockets(raop_rtp);
+        logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp could not create thread");
+    }
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
@@ -853,35 +876,18 @@ void
 raop_rtp_stop(raop_rtp_t *raop_rtp)
 {
     assert(raop_rtp);
-
-    /* Check that we are running and thread is not
-     * joined (should never be while still running) */
     MUTEX_LOCK(raop_rtp->run_mutex);
-    if (!raop_rtp->running || raop_rtp->joined) {
+    if (raop_rtp->joined || pthread_equal(pthread_self(), raop_rtp->thread)) {
         MUTEX_UNLOCK(raop_rtp->run_mutex);
         return;
     }
+    raop_rtp->joined = THREAD_JOINING;
     raop_rtp->running = 0;
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 
     /* Join the thread */
     THREAD_JOIN(raop_rtp->thread);
-
-    if (raop_rtp->csock != -1) {
-        CLOSESOCKET(raop_rtp->csock);
-        raop_rtp->csock = -1;
-    }
-
-    if (raop_rtp->rtp_session_dsock) {
-        kernel_timestamp_session_destroy(raop_rtp->rtp_session_dsock);
-        raop_rtp->rtp_session_dsock = NULL;
-        raop_rtp->dsock = -1;
-    } else if (raop_rtp->dsock != -1) {
-        CLOSESOCKET(raop_rtp->dsock);
-        raop_rtp->dsock = -1;
-    }
-
-    /* Flush buffer into initial state */
+    raop_rtp_close_sockets(raop_rtp);
     raop_buffer_flush(raop_rtp->buffer, -1);
 
     /* Mark thread as joined */

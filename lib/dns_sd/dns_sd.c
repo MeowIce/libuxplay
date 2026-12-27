@@ -126,6 +126,8 @@ typedef struct dnssd_private_s {
 
     TXTRecordRef raop_record;
     TXTRecordRef airplay_record;
+    int raop_record_valid;
+    int airplay_record_valid;
 
     DNSServiceRef raop_service;
     DNSServiceRef airplay_service;
@@ -227,13 +229,19 @@ dnssd_private_unregister(void *dnssd_private)
     if (dnssd->airplay_service) {
         dnssd->DNSServiceRefDeallocate(dnssd->airplay_service);
         dnssd->airplay_service = NULL;
+    }
+    if (dnssd->airplay_record_valid) {
         dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
+        dnssd->airplay_record_valid = 0;
     }
 
     if (dnssd->raop_service) {
         dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
         dnssd->raop_service = NULL;
+    }
+    if (dnssd->raop_record_valid) {
         dnssd->TXTRecordDeallocate(&dnssd->raop_record);
+        dnssd->raop_record_valid = 0;
     }
 }
 
@@ -274,7 +282,10 @@ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
     if (dnssd->raop_service) {
         dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
         dnssd->raop_service = NULL;
+    }
+    if (dnssd->raop_record_valid) {
         dnssd->TXTRecordDeallocate(&dnssd->raop_record);
+        dnssd->raop_record_valid = 0;
     }
     
 #if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
@@ -305,6 +316,7 @@ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
     strncat(servname, dnssd_public->name, sizeof(servname)-strlen(servname)-1);
     
     dnssd->TXTRecordCreate(&dnssd->raop_record, 0, NULL);
+    dnssd->raop_record_valid = 1;
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "ch", strlen(RAOP_CH), RAOP_CH);
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "cn", strlen(RAOP_CN), RAOP_CN);
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "da", strlen(RAOP_DA), RAOP_DA);
@@ -351,7 +363,6 @@ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
                                                           NULL);
 
     if (retval != kDNSServiceErr_NoError) {
-        dnssd->TXTRecordDeallocate(&dnssd->raop_record);
         dnssd->raop_service = NULL;
     }
     
@@ -373,7 +384,10 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
     if (dnssd->airplay_service) {
         dnssd->DNSServiceRefDeallocate(dnssd->airplay_service);
         dnssd->airplay_service = NULL;
+    }
+    if (dnssd->airplay_record_valid) {
         dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
+        dnssd->airplay_record_valid = 0;
     }
     
 #if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
@@ -396,6 +410,7 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
 
     // flags is a string representing a 20-bit flag (up to 3 hex digits)
     dnssd->TXTRecordCreate(&dnssd->airplay_record, 0, NULL);
+    dnssd->airplay_record_valid = 1;
     dnssd->TXTRecordSetValue(&dnssd->airplay_record, "deviceid", strlen(device_id), device_id);
     dnssd->TXTRecordSetValue(&dnssd->airplay_record, "features", strlen(features), features);
     switch (dnssd_public->pin_pw) {
@@ -430,7 +445,6 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
                                                            NULL);
 
     if (retval != kDNSServiceErr_NoError) {
-        dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
         dnssd->airplay_service = NULL;
     }
 
@@ -445,6 +459,10 @@ dnssd_get_raop_txt(dnssd_t *dnssd_public, int *length)
     dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;    
     assert(length);
 
+    if (!dnssd->raop_record_valid) {
+        *length = 0;
+        return NULL;
+    }
     *length = dnssd->TXTRecordGetLength(&dnssd->raop_record);
     return dnssd->TXTRecordGetBytesPtr(&dnssd->raop_record);
 }
@@ -457,6 +475,10 @@ dnssd_get_airplay_txt(dnssd_t *dnssd_public, int *length)
     dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;    
     assert(length);
 
+    if (!dnssd->airplay_record_valid) {
+        *length = 0;
+        return NULL;
+    }
     *length = dnssd->TXTRecordGetLength(&dnssd->airplay_record);
     return dnssd->TXTRecordGetBytesPtr(&dnssd->airplay_record);
 }
@@ -468,15 +490,14 @@ dnssd_unregister_raop(dnssd_t *dnssd_public)
     assert(dnssd_public->dnssd_private);
     dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;    
 
-    if (!dnssd->raop_service) {
-        return;
+    if (dnssd->raop_service) {
+        dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
+        dnssd->raop_service = NULL;
     }
-
-    /* Deallocate TXT record */
-    dnssd->TXTRecordDeallocate(&dnssd->raop_record);
-
-    dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
-    dnssd->raop_service = NULL;
+    if (dnssd->raop_record_valid) {
+        dnssd->TXTRecordDeallocate(&dnssd->raop_record);
+        dnssd->raop_record_valid = 0;
+    }
 }
 
 void
@@ -486,15 +507,14 @@ dnssd_unregister_airplay(dnssd_t *dnssd_public)
     assert(dnssd_public->dnssd_private);
     dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;    
 
-    if (!dnssd->airplay_service) {
-        return;
+    if (dnssd->airplay_service) {
+        dnssd->DNSServiceRefDeallocate(dnssd->airplay_service);
+        dnssd->airplay_service = NULL;
     }
-
-    /* Deallocate TXT record */
-    dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
-
-    dnssd->DNSServiceRefDeallocate(dnssd->airplay_service);
-    dnssd->airplay_service = NULL;
+    if (dnssd->airplay_record_valid) {
+        dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
+        dnssd->airplay_record_valid = 0;
+    }
 }
 
 static DNSServiceRef

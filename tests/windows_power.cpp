@@ -1,4 +1,9 @@
-// Exercise the engine callbacks without opening network sockets or a render window.
+// Exercise power callbacks and local mirror disconnects without a render window.
+extern "C" {
+#include "../lib/raop_ntp.h"
+#include "../lib/netutils.h"
+#include "../lib/raop_rtp_mirror.h"
+}
 #include "../uxplay.cpp"
 
 static void expect_requests(bool active) {
@@ -13,9 +18,54 @@ static void expect_requests(bool active) {
     }
 }
 
+static void test_mirror_disconnect() {
+    if (netutils_init()) exit(1);
+    ntp_global_init();
+    HANDLE changed = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    raop_callbacks_t callbacks = {};
+    callbacks.cls = changed;
+    callbacks.mirror_video_running = [](void *event, bool active) {
+        mirror_video_running(nullptr, active);
+        SetEvent(event);
+    };
+    logger_t *logger = logger_init();
+    logger_set_callback(logger, log_callback, nullptr);
+    timing_protocol_t protocol = TP_NONE;
+    auto *ntp = raop_ntp_init(logger, &callbacks, "127.0.0.1", 4, 0, &protocol);
+    unsigned char key[16] = {};
+    auto *mirror = raop_rtp_mirror_init(logger, &callbacks, ntp, "127.0.0.1", 4, key);
+    unsigned short port = 0;
+    raop_rtp_mirror_start(mirror, &port, 0);
+    expect_requests(false);
+
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(port);
+    // Close during a partial header, then a partial report. Finally stop with the peer still open.
+    for (int bytes : {1, 129, 2}) {
+        SOCKET peer = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (connect(peer, (sockaddr *)&address, sizeof(address))) exit(1);
+        if (WaitForSingleObject(changed, 2000) != WAIT_OBJECT_0) exit(1);
+        expect_requests(true);
+        const char report[129] = {16, 0, 0, 0, 5};
+        if (send(peer, report, bytes, 0) != bytes) exit(1);
+        if (bytes == 2) raop_rtp_mirror_stop(mirror);
+        closesocket(peer);
+        if (WaitForSingleObject(changed, 2000) != WAIT_OBJECT_0) exit(1);
+        expect_requests(false);
+    }
+    raop_rtp_mirror_destroy(mirror);
+    raop_ntp_destroy(ntp);
+    logger_destroy(logger);
+    CloseHandle(changed);
+    netutils_cleanup();
+}
+
 int main() {
     if (!windows_screensaver_request_init()) return 1;
     expect_requests(false);
+    test_mirror_disconnect();
     for (const char *sink : {"d3d11videosink", "d3d12videosink", "autovideosink"}) {
         videosink = sink;
         mirror_video_running(nullptr, true);

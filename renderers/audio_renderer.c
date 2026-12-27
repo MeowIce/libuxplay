@@ -311,7 +311,7 @@ void  audio_renderer_start(unsigned char *ct) {
 void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned short *seqnum, uint64_t *ntp_time) {
     GstBuffer *buffer = NULL;
 
-    if (!render_audio) return;    /* do nothing unless render_audio == TRUE */
+    if (!render_audio || !renderer || !data || !data_len || *data_len <= 0 || !ntp_time) return;
 
     GstClockTime pts = (GstClockTime) *ntp_time ;    /* now in nsecs */
     //GstClockTimeDiff latency = GST_CLOCK_DIFF(gst_element_get_current_clock_time (renderer->appsrc), pts);
@@ -324,7 +324,6 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
             return;
         }
     }
-    if (data_len == 0 || renderer == NULL) return;
 
     /* all audio received seems to be either ct = 8 (AAC_ELD 44100/2 spf 460 ) AirPlay Mirror protocol *
      * or ct = 2 (ALAC 44100/16/2 spf 352) AirPlay protocol.                                           *
@@ -369,6 +368,7 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
     } else {
         logger_log(logger, LOGGER_ERR, "*** ERROR invalid  audio frame (compression_type %d) skipped ", renderer->ct);
         logger_log(logger, LOGGER_ERR, "***       first byte of invalid frame was  0x%2.2x ", (unsigned int) data[0]);
+        gst_buffer_unref(buffer);
     }
 }
 
@@ -392,6 +392,7 @@ void audio_renderer_flush() {
 void audio_renderer_destroy() {
     for (int i = 0; i < NFORMATS ; i++ ) {
         renderer = renderer_type[i];
+        if (!renderer) continue;
         audio_renderer_stop();
         gst_object_unref (renderer_type[i]->bus);
         renderer_type[i]->bus = NULL;
@@ -402,6 +403,7 @@ void audio_renderer_destroy() {
         gst_object_unref (renderer_type[i]->pipeline);
         renderer_type[i]->pipeline = NULL;
         free(renderer_type[i]);
+        renderer_type[i] = NULL;
     }
 }
 
@@ -411,15 +413,15 @@ static gboolean gstreamer_audio_pipeline_bus_callback(GstBus *bus, GstMessage *m
         GError *err = NULL;
         gchar *debug = NULL;
         gst_message_parse_error (message, &err, &debug);
-        logger_log(logger, LOGGER_INFO, "GStreamer error (audio): %s %s", GST_MESSAGE_SRC_NAME(message),err->message);
-        g_error_free(err);
+        logger_log(logger, LOGGER_INFO, "GStreamer error (audio): %s %s", GST_MESSAGE_SRC_NAME(message), err ? err->message : "unknown error");
+        g_clear_error(&err);
         g_free(debug);
-        if (renderer->appsrc) {
-            gst_app_src_end_of_stream (GST_APP_SRC(renderer->appsrc));
-        }
+        audio_renderer_t *owner = renderer;
+        if (!owner || owner->bus != bus) break;
+        if (owner->appsrc) gst_app_src_end_of_stream (GST_APP_SRC(owner->appsrc));
         gst_bus_set_flushing(bus, TRUE);
-        gst_element_set_state (renderer->pipeline, GST_STATE_READY);
-        g_main_loop_quit( (GMainLoop *) loop);
+        gst_element_set_state (owner->pipeline, GST_STATE_READY);
+        if (loop) g_main_loop_quit((GMainLoop *) loop);
 	break;
     }
     case GST_MESSAGE_EOS:

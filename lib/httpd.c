@@ -670,7 +670,7 @@ httpd_start(httpd_t *httpd, unsigned short *port)
     assert(port);
 
     MUTEX_LOCK(httpd->run_mutex);
-    if (httpd->running || !httpd->joined) {
+    if (httpd->running || httpd->joined != 1) {
         MUTEX_UNLOCK(httpd->run_mutex);
         return 0;
     }
@@ -707,6 +707,20 @@ httpd_start(httpd_t *httpd, unsigned short *port)
     httpd->running = 1;
     httpd->joined = 0;
     THREAD_CREATE(httpd->thread, httpd_thread, httpd);
+    if (!httpd->thread) {
+        httpd->running = 0;
+        httpd->joined = 1;
+        if (httpd->server_fd4 != -1) {
+            CLOSESOCKET(httpd->server_fd4);
+            httpd->server_fd4 = -1;
+        }
+        if (httpd->server_fd6 != -1) {
+            CLOSESOCKET(httpd->server_fd6);
+            httpd->server_fd6 = -1;
+        }
+        MUTEX_UNLOCK(httpd->run_mutex);
+        return -1;
+    }
     MUTEX_UNLOCK(httpd->run_mutex);
 
     return 1;
@@ -720,7 +734,7 @@ httpd_is_running(httpd_t *httpd)
     assert(httpd);
 
     MUTEX_LOCK(httpd->run_mutex);
-    running = httpd->running || !httpd->joined;
+    running = httpd->running;
     MUTEX_UNLOCK(httpd->run_mutex);
 
     return running;
@@ -732,10 +746,11 @@ httpd_stop(httpd_t *httpd)
     assert(httpd);
 
     MUTEX_LOCK(httpd->run_mutex);
-    if (!httpd->running || httpd->joined) {
+    if (httpd->joined || pthread_equal(pthread_self(), httpd->thread)) {
         MUTEX_UNLOCK(httpd->run_mutex);
         return;
     }
+    httpd->joined = THREAD_JOINING;
     httpd->running = 0;
     MUTEX_UNLOCK(httpd->run_mutex);
 

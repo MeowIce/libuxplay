@@ -28,6 +28,8 @@
 #include <ctype.h>
 #include <string>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <vector>
 #include <array>
 #include <fstream>
@@ -47,7 +49,6 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <iphlpapi.h>
-#include <mutex>
 #include <sddl.h>
 #include <io.h>
 #include <fcntl.h>
@@ -112,7 +113,7 @@ static bool video_sync = true;
 static int64_t audio_delay_alac = 0;
 static int64_t audio_delay_aac = 0;
 static bool relaunch_video = false;
-static bool reset_loop = false;
+static std::atomic<bool> reset_loop{false};
 static unsigned int open_connections= 0;
 static std::string videosink = "autovideosink";
 static std::string videosink_options = "";
@@ -128,7 +129,8 @@ static bool new_window_closing_behavior = false;
 static bool new_window_closing_behavior = true;
 #endif
 static bool close_window;
-static bool full_video_reset = true;
+static bool full_video_reset = false;
+static std::mutex video_renderer_mutex;
 static std::string video_parser = "h264parse";
 static std::string video_decoder = "decodebin";
 static std::string video_converter = "videoconvert";
@@ -217,9 +219,9 @@ static std::string track_title;
 static std::string track_album;
 static std::string coverart_artist;
 static std::string ble_filename = "";
+static bool ble_published = false;
 static std::string rtp_pipeline = "";
 static std::string audio_rtp_pipeline = "";
-static GMainLoop *gmainloop = NULL;
 static bool mux_to_file = false;
 static std::string mux_filename = "recording";
 static bool raspberry_pi_hls_support = false;
@@ -637,20 +639,18 @@ static size_t write_metadata(const char *filename, const char *text) {
     return count;
 }
 
-static int write_bledata( const uint32_t *pid, const char *process_name, const char *filename) {
-    char name[16] { 0 };
-    size_t len = strlen(process_name);
-    FILE *fp = fopen_utf8(filename, "wb");
-    if (!fp) {
-        printf("Failed to open file %s\n", filename);
-        return 0;
-    }
-    printf("port %u\n", raop_port);
-    size_t count = sizeof(uint16_t) * fwrite(&raop_port, sizeof(uint16_t), 1, fp);
-    count += sizeof(uint32_t) * fwrite(pid, sizeof(uint32_t), 1, fp);
-    count += sizeof(char) * len * fwrite(process_name, 1, len * sizeof(char), fp);
-    fclose(fp);
-    return (int) count;
+static bool write_bledata(uint32_t pid, const char *process_name) {
+    FILE *fp = fopen_utf8(ble_filename.c_str(), "wb");
+    if (!fp) return false;
+    const uint16_t port = GUINT16_TO_LE(raop_port);
+    pid = GUINT32_TO_LE(pid);
+    const size_t len = strlen(process_name);
+    const bool written = fwrite(&port, sizeof(port), 1, fp) == 1 &&
+                         fwrite(&pid, sizeof(pid), 1, fp) == 1 &&
+                         fwrite(process_name, 1, len, fp) == len;
+    if (fclose(fp) == 0 && written) return true;
+    remove_utf8(ble_filename.c_str());
+    return false;
 }
 
 static char *create_pin_display(char *pin_str, int margin, int gap) {
@@ -838,12 +838,11 @@ static gboolean x11_window_callback(gpointer loop) {
 
 /* signals handlers (ctrl-c, etc )*/
 
-static void cleanup();
+[[noreturn]] static void cleanup(int status = 0);
 
 #ifdef _WIN32
 static gboolean handle_signal(gpointer data) {
-    relaunch_video = false;
-    g_main_loop_quit(gmainloop);
+    stop_uxplay();
     return G_SOURCE_REMOVE;
 }
 
@@ -852,13 +851,9 @@ static BOOL WINAPI CtrlHandler(DWORD signal) {
     case CTRL_C_EVENT:
     case CTRL_CLOSE_EVENT:
     case CTRL_SHUTDOWN_EVENT:
-        if (gmainloop) {
-            g_idle_add(handle_signal, NULL);
-            return TRUE;
-        } else {  
-            cleanup();
-            exit(0);
-	}
+        // Only the GLib thread may tear down a partially started or active server.
+        g_idle_add(handle_signal, NULL);
+        return TRUE;
     default:
         return FALSE;
     }
@@ -866,7 +861,6 @@ static BOOL WINAPI CtrlHandler(DWORD signal) {
 #else
 static void CtrlHandler(int signum) {
     cleanup();
-    exit(0);
 }
 
 static gboolean sigint_callback(gpointer loop) {
@@ -966,10 +960,10 @@ static void main_loop()  {
     monitor_progress = false;
     reset_loop = false;
     reset_httpd = false;
-    preserve_connections = false;
     n_video_renderers = 0;
     n_audio_renderers = 0;
     if (use_video) {
+        std::lock_guard<std::mutex> lock(video_renderer_mutex);
         n_video_renderers = 1;
         relaunch_video = true;
         if (url.empty()) {
@@ -994,11 +988,13 @@ static void main_loop()  {
         }
     }
     if (use_audio) {
-        rtptime_start = 0;
-        rtptime_end = 0;
+        if (!preserve_connections) {
+            rtptime_start = 0;
+            rtptime_end = 0;
+            artist.erase();
+            coverart_artist.erase();
+        }
         monitor_progress = true;
-        artist.erase();
-        coverart_artist.erase();
         progress_id  = g_timeout_add_seconds(1,(GSourceFunc) progress_callback, (gpointer) loop);
         n_audio_renderers = 2;
         g_assert(n_audio_renderers <= MAX_AUDIO_RENDERERS);
@@ -1007,6 +1003,7 @@ static void main_loop()  {
         }
     }
 
+    preserve_connections = false;
     missed_feedback = 0;
     guint feedback_watch_id = g_timeout_add_seconds(1, (GSourceFunc) feedback_callback, (gpointer) loop);
     guint reset_watch_id = g_timeout_add(100, (GSourceFunc) reset_callback, (gpointer) loop);
@@ -1016,9 +1013,7 @@ static void main_loop()  {
     const int dnssd_services[2] = { DNSSD_SERVICE_RAOP, DNSSD_SERVICE_AIRPLAY };
 #endif
 
-#ifdef _WIN32
-    gmainloop = loop;
-#else 
+#ifndef _WIN32
     signal(SIGINT, SIG_DFL);
     signal(SIGTERM, SIG_DFL);
     signal(SIGHUP, SIG_DFL);
@@ -1058,9 +1053,7 @@ static void main_loop()  {
     windows_stream_running(HLS, false);
 #endif
 
-#ifdef _WIN32
-    gmainloop = NULL;
-#else
+#ifndef _WIN32
     signal(SIGINT, CtrlHandler);  //switch back to non-mainloop CtrlHandler
     signal(SIGTERM, CtrlHandler);
     signal(SIGHUP, CtrlHandler);
@@ -1089,6 +1082,7 @@ static void main_loop()  {
     if (progress_id > 0) g_source_remove(progress_id);
     if (video_eos_watch_id > 0) g_source_remove(video_eos_watch_id);
     if (feedback_watch_id > 0) g_source_remove(feedback_watch_id);
+    g_loop = NULL;
     g_main_loop_unref(loop);
 }    
 
@@ -1100,39 +1094,31 @@ static int parse_hw_addr (std::string str, std::vector<char> &hw_addr) {
 }
 
 static const char *get_homedir() {
-    const char *homedir = getenv("XDG_CONFIG_HOMEDIR");
-    if (homedir == NULL) {
-        homedir = getenv("HOME");
-    }
-#ifndef _WIN32
-    if (homedir == NULL){
-        homedir = getpwuid(getuid())->pw_dir;
-    }
+    const char *homedir = g_getenv("XDG_CONFIG_HOMEDIR");
+    if (!homedir || !*homedir) homedir = g_getenv("HOME");
+    if (!homedir || !*homedir) homedir = g_get_home_dir();
+    return homedir && *homedir ? homedir : nullptr;
+}
+
+static std::ifstream open_input_file(const char *filename) {
+#ifdef _WIN32
+    return std::ifstream(utf8_to_wide(filename).c_str());
+#else
+    return std::ifstream(filename);
 #endif
-    return homedir;
 }
 
 static std::string find_uxplay_config_file() {
-    std::string no_config_file = "";
-    const char *homedir = NULL;
-    const char *uxplayrc = NULL;
-    std::string config0, config1, config2;
-    struct stat sb;
-    uxplayrc = getenv("UXPLAYRC");   /* first look for $UXPLAYRC */
-    if (uxplayrc) {
-        config0 = uxplayrc;
-        if (stat(config0.c_str(), &sb) == 0) return config0;
+    const char *rc = g_getenv("UXPLAYRC");
+    if (rc && g_file_test(rc, G_FILE_TEST_IS_REGULAR)) return rc;
+    const char *home = get_homedir();
+    if (home) {
+        for (const char *suffix : {"/.uxplayrc", "/.config/uxplayrc"}) {
+            std::string path = std::string(home) + suffix;
+            if (g_file_test(path.c_str(), G_FILE_TEST_IS_REGULAR)) return path;
+        }
     }
-    homedir = get_homedir();
-    if (homedir) {
-      config1 = homedir;
-      config1.append("/.uxplayrc");
-      if (stat(config1.c_str(), &sb) == 0) return config1;  /* look for ~/.uxplayrc */
-      config2 = homedir;
-      config2.append("/.config/uxplayrc"); /* look for ~/.config/uxplayrc */
-      if (stat(config2.c_str(), &sb) == 0) return config2;
-    }
-    return no_config_file;
+    return {};
 }
 
 static std::string find_mac () {
@@ -1746,9 +1732,8 @@ static void parse_arguments (int argc, char *argv[]) {
     // Parse arguments
     for (int i = 1; i < argc; i++) {
         if (!is_utf8(argv[i], NULL)) {
-            fprintf(stderr,"Error: detected a non-ascii or non-UTF-8 string \"%s\""
-                    "while parsing input arguments", argv[i]);
-            exit(0);
+            fprintf(stderr, "Error: argument %d is not valid UTF-8\n", i);
+            exit(1);
         }
     }
     for (int i = 1; i < argc; i++) {
@@ -2291,7 +2276,7 @@ static void parse_arguments (int argc, char *argv[]) {
                 password.append(argv[++i]);
                 pin_pw = 2;
                 if (password.size() < min_password_length) {
-                    fprintf(stderr, "invalid client-access password \"%s\": length must be at least %u characters\n", password.c_str(), min_password_length);
+                    fprintf(stderr, "invalid client-access password: length must be at least %u characters\n", min_password_length);
                     exit(1);
                 }
             } else {
@@ -2307,7 +2292,12 @@ static void parse_arguments (int argc, char *argv[]) {
                     exit(1);
                 }   
             } else {
-                dacpfile.append(get_homedir());
+                const char *homedir = get_homedir();
+                if (!homedir) {
+                    fprintf(stderr, "cannot determine home directory for default DACP file\n");
+                    exit(1);
+                }
+                dacpfile.append(homedir);
                 dacpfile.append("/.uxplay.dacp");
             }
         } else if (arg == "-taper") {
@@ -2578,12 +2568,11 @@ static int parse_dmap_header(const unsigned char *metadata, char *tag, int *len)
 
 static int register_dnssd() {
     int dnssd_error;
-    int dnssd_type = 0;
-    uint64_t features;
-    
+    int txt_length = 0;
+
     dnssd_error = dnssd_register_raop(dnssd, raop_port);
     if (dnssd_error) {
-        if (ble_filename.empty()) {
+        if (ble_filename.empty() || !dnssd_get_raop_txt(dnssd, &txt_length) || !txt_length) {
             LOGE("dnssd_register_raop failed with error code %d", dnssd_error);
             dnssd_error_text(&dnssd_error, appname);
             return -3;
@@ -2594,7 +2583,7 @@ static int register_dnssd() {
 
     dnssd_error = dnssd_register_airplay(dnssd, airplay_port);
     if (dnssd_error) {
-        if (ble_filename.empty()) {
+        if (ble_filename.empty() || !dnssd_get_airplay_txt(dnssd, &txt_length) || !txt_length) {
             LOGE("dnssd_register_airplay failed with error code %d", dnssd_error);
             dnssd_error_text(&dnssd_error, appname);
             return -4;
@@ -2787,6 +2776,7 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
     case RESET_TYPE_HLS_EOS:
         LOGD("video_reset: type= HLS_eos");
         if (use_video) {
+            std::lock_guard<std::mutex> lock(video_renderer_mutex);
             video_renderer_stop();
            /* reset the video renderer immediately to avoid a timing issue if we wait for main_loop to reset */ 
             video_renderer_destroy();
@@ -2795,21 +2785,21 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
                                 videosink_options.c_str(), fullscreen, video_sync, h265_support,
                                 render_coverart, playbin_version, NULL);
             video_renderer_start();
-            close_window = false;  // we already closed the window
+            full_video_reset = false;
+            close_window = false; // we already closed the window
         }
         preserve_connections = false; //we already closed all other connections
         remote_clock_offset = 0;
         relaunch_video = true;
         break;
+    case RESET_TYPE_RTP_VIDEO_ONLY:
     case RESET_TYPE_RTP_TO_HLS_TEARDOWN:
-        LOGD("video_reset: type = RTP_to_HLS_Shutdown");
         preserve_connections = true;
+        // fall through
     case RESET_TYPE_RTP_SHUTDOWN:
-        LOGD("video_reset: type = RTP_Shutdown");      
-        if (use_video) {
-            video_renderer_stop();
-        }
-        remote_clock_offset = 0;
+        // Codec selection discarded the other pipelines. Recreate them before adding bus watches.
+        full_video_reset = h265_support || render_coverart;
+        if (type != RESET_TYPE_RTP_VIDEO_ONLY) remote_clock_offset = 0;
         relaunch_video = true;
         break;
     case RESET_TYPE_HLS_SHUTDOWN:
@@ -2853,6 +2843,7 @@ extern "C" int video_set_codec_and_size(void *cls, video_codec_t codec, unsigned
     geom.y_offset = (int) y_offset;
     geom.width = (int) width;
     geom.height = (int) height;
+    std::lock_guard<std::mutex> lock(video_renderer_mutex);
     return video_renderer_choose_codec_and_size(false, video_is_h265, &geom);
 }
 
@@ -2940,6 +2931,7 @@ extern "C" void conn_reset (void *cls, int reason) {
         close_window = false;    /* leave "frozen" window open */
     }
     reset_httpd = true;
+    full_video_reset = reason == 0 || h265_support || render_coverart;
     relaunch_video = true;
     reset_loop = true;
 }
@@ -3168,17 +3160,18 @@ extern "C" void audio_set_coverart(void *cls, const void *buffer, int buflen) {
         write_coverart(coverart_filename.c_str(), buffer, buflen);
         LOGI("coverart size %d written to %s", buflen,  coverart_filename.c_str());
     } else if (buffer && render_coverart) {
+        std::lock_guard<std::mutex> lock(video_renderer_mutex);
         video_geometry_t geom = {0};
-        video_renderer_choose_codec_and_size(true, false, &geom);  /* video_is_jpeg = true */
+        if (video_renderer_choose_codec_and_size(true, false, &geom) != 0) return;
         video_renderer_display_jpeg(buffer, &buflen);
         coverart_artist = "_pending_";
     }
 }
 
 extern "C" void audio_stop_coverart_rendering(void *cls) {
-    if (render_coverart) {
-        video_reset(cls, RESET_TYPE_RTP_SHUTDOWN);
-    }
+    if (!render_coverart) return;
+    std::lock_guard<std::mutex> lock(video_renderer_mutex);
+    if (video_renderer_is_coverart()) video_reset(cls, RESET_TYPE_RTP_SHUTDOWN);
 }
 
 extern "C" void audio_set_progress(void *cls, uint32_t *start, uint32_t *curr, uint32_t *end) {
@@ -3238,6 +3231,7 @@ extern "C" void audio_set_metadata(void *cls, const void *buffer, int buflen) {
     }
     // Update video renderer with track metadata for cover art display
     if (render_coverart) {
+        std::lock_guard<std::mutex> lock(video_renderer_mutex);
         video_renderer_set_track_metadata(
             track_title.length() ? track_title.c_str() : NULL,
             artist.length() ? artist.c_str() : NULL,
@@ -3440,9 +3434,8 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3], 
     raop_set_log_callback(raop, log_callback, NULL);
     raop_set_log_level(raop, log_level);
     /* set nohold = 1 to allow  capture by new client */
-    if (raop_init2(raop, nohold, mac_address.c_str(), keyfile.c_str())){
+    if (raop_init2(raop, nohold, mac_address.c_str(), keyfile.c_str())) {
         LOGE("Error initializing raop (2)!");
-        free (raop);
         return -1;
     }
 
@@ -3464,19 +3457,17 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3], 
     raop_set_tcp_ports(raop, tcp);
     raop_set_udp_ports(raop, udp);
 
+    raop_set_dnssd(raop, dnssd);
+    if (hls_support) {
+        raop_set_lang(raop, lang_requested.c_str(), lang_subtitles.c_str(), lang_system.c_str());
+    }
     raop_port = raop_get_port(raop);
-    raop_start_httpd(raop, &raop_port);
-    raop_set_port(raop, raop_port);
-
-    /* use raop_port for airplay_port (instead of tcp[2]) */
-    airplay_port = raop_port;
-
-    if (dnssd) {
-        raop_set_dnssd(raop, dnssd);
-    } else {
-        LOGE("raop_set failed to set dnssd");
+    if (raop_start_httpd(raop, &raop_port) != 1) {
+        LOGE("Cannot start RAOP listener on TCP port %u", raop_port);
         return -2;
     }
+    raop_set_port(raop, raop_port);
+    airplay_port = raop_port;
     return 0;
 }
 
@@ -3488,17 +3479,21 @@ static void stop_raop_server () {
     return;
 }
 
-static void read_config_file(const char * filename, const char * uxplay_name) {
-    std::string config_file = filename;
+static void read_config_file(const char *filename, const char *uxplay_name) {
     std::string option_char = "-";
     std::vector<std::string> options;
     options.push_back(uxplay_name);
-    std::ifstream file(config_file);
+    auto file = open_input_file(filename);
     if (file.is_open()) {
-        fprintf(stdout,"UxPlay: reading configuration from  %s\n", config_file.c_str());
+        fprintf(stdout, "UxPlay: reading configuration from %s\n", filename);
         std::string line;
         while (std::getline(file, line)) {
-            if (line[0] == '#') continue;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty() || line[0] == '#') continue;
+            if (!g_utf8_validate(line.data(), line.size(), nullptr)) {
+                fprintf(stderr, "UxPlay: invalid UTF-8 in %s\n", filename);
+                exit(1);
+            }
             //  first process line into separate option items with '\0' as delimiter
             bool is_part_of_item, in_quotes;
             char endchar;
@@ -3537,6 +3532,10 @@ static void read_config_file(const char * filename, const char * uxplay_name) {
                 }
             }
 
+            if (is_part_of_item && in_quotes) {
+                fprintf(stderr, "UxPlay: unterminated quote in %s\n", filename);
+                exit(1);
+            }
             // now tokenize the processed line   
             std::istringstream iss(line);
             std::string token;
@@ -3552,9 +3551,10 @@ static void read_config_file(const char * filename, const char * uxplay_name) {
                 }
 	    }
 	}
-        file.close();
-    } else {
-        fprintf(stderr,"UxPlay: failed to open configuration file at %s\n", config_file.c_str());
+    }
+    if (!file.is_open() || file.bad()) {
+        fprintf(stderr, "UxPlay: failed to read configuration file at %s\n", filename);
+        exit(1);
     }
     if (options.size() > 1) {
 
@@ -3628,16 +3628,11 @@ int start_uxplay (int argc, char *argv[]) {
     for (int i = 1; i < argc ; i++) {
         std::string arg(argv[i]);
         if (arg == "-rc") {
-            struct stat sb;
             if (i+1 == argc) {
                 LOGE ("option -rc requires a filename  (-rc <filename>)");
                 exit(1);
             }
             rcfile = argv[i+1];
-            if (stat(rcfile, &sb) == -1) {
-                LOGE("startup file %s specified by option -rc was not found", rcfile);
-                exit(0);
-            }
             break;
         }
     }
@@ -3662,32 +3657,23 @@ int start_uxplay (int argc, char *argv[]) {
     if (debug_log && suppress_packet_debug_data) {
         log_level = LOGGER_DEBUG;
     }
+    if (videosink == "0") {
+        use_video = false;
+        hls_support = false;
+        render_coverart = false;
+    }
     if (hls_support) {
-        /* get system language choice(s) */
-        char *lang_env = getenv("LANGUAGE");
-        if (lang_env && strlen(lang_env)) {
-            lang_system.erase();
-            lang_system = lang_env;
+        const char *languages = g_getenv("LANGUAGE");
+        if (languages && *languages) {
+            lang_system = languages;
+        } else {
+            // GLib observes LC_ALL, LC_MESSAGES and LANG, then the Windows user locale.
+            lang_system = g_get_language_names()[0];
+            size_t pos = lang_system.find('.');
+            if (pos != std::string::npos) lang_system.erase(pos);
+            std::replace(lang_system.begin(), lang_system.end(), '_', '-');
+            if (lang_system.empty() || lang_system == "C" || lang_system == "POSIX") lang_system = "en";
         }
-        if (lang_system.empty()) {
-            lang_env = getenv("LC_ALL");
-            if (!(lang_env && strlen(lang_env))) {
-                lang_env = getenv("LC_MESSAGES");
-            }
-            if (!(lang_env && strlen(lang_env))) {
-                lang_env = getenv("LANG");
-            }
-            if (lang_env && strlen(lang_env)) {
-                lang_system.erase();
-                lang_system = lang_env;
-                size_t pos = lang_system.find('.');
-                if (pos != std::string::npos) {
-                    lang_system.erase(pos);
-                }
-                std::replace(lang_system.begin(), lang_system.end(), '_', '-');
-            }
-        }
-        g_assert(!lang_system.empty());
     }
 
 #ifdef _WIN32    /*  use utf-8 terminal output; don't buffer stdout in WIN32 when debug_log = false */
@@ -3778,10 +3764,8 @@ int start_uxplay (int argc, char *argv[]) {
     }
 #endif
 
-    if (videosink == "0") {
-        use_video = false;
-	videosink.erase();
-        videosink.append("fakesink");
+    if (!use_video) {
+        videosink = "fakesink";
 	videosink_options.erase();
 	LOGI("video_disabled");
         display[3] = 1; /* set fps to 1 frame per sec when no video will be shown */
@@ -3835,24 +3819,15 @@ int start_uxplay (int argc, char *argv[]) {
     }
 
     /* read in public keys that were previously registered with pair-setup-pin */
-    if (pin_pw == 1 && registration_list && strlen(pairing_register.c_str())) {
-        size_t len = 0;
-        std::string  key;
-        int clients = 0;
-        std::ifstream file(pairing_register);
-        if (file.is_open()) {
-            std::string line;
-            while (std::getline(file, line)) {
-                /*32 bytes pk -> base64 -> strlen(pk64) = 44 chars = line[0:43]; add '\0' at line[44] */ 
-                line[44] = '\0';
-                std::string pk = line.c_str();
-                registered_keys.push_back(key.assign(pk));
-                clients ++;
-            }
-            if (clients) {
-                LOGI("Register %s lists %d pin-registered clients", pairing_register.c_str(), clients);
-            }
-            file.close();
+    if (pin_pw == 1 && registration_list && !pairing_register.empty()) {
+        auto file = open_input_file(pairing_register.c_str());
+        std::string line;
+        while (std::getline(file, line)) {
+            // A registration starts with a 44-character base64 public key.
+            if (line.size() >= 44) registered_keys.emplace_back(line, 0, 44);
+        }
+        if (!registered_keys.empty()) {
+            LOGI("Register %s lists %zu pin-registered clients", pairing_register.c_str(), registered_keys.size());
         }
     }
 
@@ -3949,56 +3924,40 @@ int start_uxplay (int argc, char *argv[]) {
     /* starting volume is the user-selected initial volume */
     current_volume = initial_volume;
     
-    if (start_dnssd(server_hw_addr, server_name)) {
-        cleanup();
-    }
-    if (start_raop_server(display, tcp, udp, debug_log)) {
-        stop_dnssd();
-        cleanup();
+    if (start_dnssd(server_hw_addr, server_name) ||
+        start_raop_server(display, tcp, udp, debug_log) || register_dnssd()) {
+        cleanup(1);
     }
 
-    if (hls_support) {
-        raop_set_lang(raop, lang_requested.c_str(), lang_subtitles.c_str(), lang_system.c_str());
-    }
-
-#define PID_MAX 4194304 // 2^22
-    if (ble_filename.length()) {
+    // BLE clients can request both TXT records as soon as they see this file.
+    if (!ble_filename.empty()) {
 #ifdef _WIN32
-        DWORD winpid = GetCurrentProcessId();
-	uint32_t pid = (uint32_t) winpid;
-        g_assert(pid <= PID_MAX);
+        uint32_t pid = GetCurrentProcessId();
 #else
-        pid_t pid = getpid();
-        g_assert (pid <= PID_MAX && pid >= 0);
+        uint32_t pid = getpid();
 #endif
-        write_bledata((uint32_t *) &pid, argv[0], ble_filename.c_str());
+        ble_published = write_bledata(pid, argv[0]);
+        if (!ble_published) {
+            LOGE("Cannot publish Bluetooth LE status at %s", ble_filename.c_str());
+            cleanup(1);
+        }
         LOGI("Bluetooth LE beacon-based service discovery is possible: PID data written to %s", ble_filename.c_str());
-    }
-    
-    if (register_dnssd()) {
-        stop_raop_server();
-        stop_dnssd();
-        cleanup();
     }
     reconnect:
     compression_type = 0;
     close_window = new_window_closing_behavior;
     main_loop();
-        if (do_shutdown) {
-        LOGI("Stopping RAOP Server...");
-        stop_raop_server();
-        stop_dnssd();
-        cleanup();
-        return 0;
-    }
+    if (do_shutdown) cleanup();
     if (relaunch_video) {
-        if (reset_httpd) {
-            raop_stop_httpd(raop);
+        // A GStreamer error quits the loop directly, without a stream TEARDOWN.
+        if (!reset_loop && !reset_httpd) {
+            reset_httpd = true;
+            full_video_reset = true;
         }
-        if (use_audio) {
-            audio_renderer_stop();
-        }
+        if (reset_httpd) raop_stop_httpd(raop);
+        if (use_audio && !preserve_connections) audio_renderer_stop();
         if (use_video && (close_window || preserve_connections || full_video_reset)) {
+            std::lock_guard<std::mutex> lock(video_renderer_mutex);
             video_renderer_destroy();
             if (!preserve_connections) {
                 url.erase();
@@ -4012,34 +3971,27 @@ int start_uxplay (int argc, char *argv[]) {
             full_video_reset = false;
             video_renderer_start();
         }
-        if (reset_httpd) {
-            unsigned short port = raop_get_port(raop);
-            raop_start_httpd(raop, &port);
-            raop_set_port(raop, port);
+        if (reset_httpd && raop_start_httpd(raop, &raop_port) != 1) {
+            LOGE("Cannot restart RAOP listener on TCP port %u", raop_port);
+            cleanup(1);
         }
-        if (mux_to_file) {
+        if (mux_to_file && !preserve_connections) {
             mux_renderer_stop();
         }
         goto reconnect;
-    } else {
-        LOGI("Stopping RAOP Server...");
-        stop_raop_server();
-        stop_dnssd();
     }
     cleanup();
 }
 
 void stop_uxplay() {
     do_shutdown = true;
-    reset_loop = true;
-    stop_raop_server();
-    stop_dnssd();
-    if (g_loop && g_main_loop_is_running(g_loop)) {
-        g_main_loop_quit(g_loop);
-    }
+    if (g_loop) g_main_loop_quit(g_loop);
 }
 
-static void cleanup() {
+[[noreturn]] static void cleanup(int status) {
+    // The GLib loop has removed its DNS-SD watches before these objects go away.
+    stop_raop_server();
+    stop_dnssd();
     if (use_audio) {
         audio_renderer_destroy();
     }
@@ -4061,9 +4013,7 @@ static void cleanup() {
     if (metadata_filename.length()) {
         remove_utf8(metadata_filename.c_str());
     }
-    if (ble_filename.length()) {
-        remove_utf8(ble_filename.c_str());
-    }
+    if (ble_published) remove_utf8(ble_filename.c_str());
 #ifdef DBUS
     if (dbus_connection) {
         LOGD("Ending D-Bus connection %p", dbus_connection);
@@ -4080,5 +4030,5 @@ static void cleanup() {
 #ifdef _WIN32
     windows_screensaver_request_destroy();
 #endif
-    exit(0);
+    exit(status);
 }

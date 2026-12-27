@@ -849,7 +849,12 @@ raop_ntp_thread(void *arg) {
                 wait_time.tv_nsec -= 1000000000LL;
             }
         }
-        pthread_cond_timedwait(&raop_ntp->wait_cond, &raop_ntp->wait_mutex, &wait_time);
+        MUTEX_LOCK(raop_ntp->run_mutex);
+        int running = raop_ntp->running;
+        MUTEX_UNLOCK(raop_ntp->run_mutex);
+        if (running) {
+            pthread_cond_timedwait(&raop_ntp->wait_cond, &raop_ntp->wait_mutex, &wait_time);
+        }
         MUTEX_UNLOCK(raop_ntp->wait_mutex);
         ntpcount = ntpcount > NTP_BURST_LIMIT ? NTP_BURST_LIMIT : ntpcount;
     }
@@ -861,6 +866,16 @@ raop_ntp_thread(void *arg) {
 
     logger_log(raop_ntp->logger, LOGGER_DEBUG, "raop_ntp exiting thread");
     return 0;
+}
+
+static void raop_ntp_close_socket(raop_ntp_t *raop_ntp) {
+    if (raop_ntp->ntp_session) {
+        kernel_timestamp_session_destroy(raop_ntp->ntp_session);
+        raop_ntp->ntp_session = NULL;
+    } else if (raop_ntp->tsock != -1) {
+        CLOSESOCKET(raop_ntp->tsock);
+    }
+    raop_ntp->tsock = -1;
 }
 
 void
@@ -875,7 +890,7 @@ raop_ntp_start(raop_ntp_t *raop_ntp, unsigned short *timing_lport)
     raop_ntp->timing_lport = *timing_lport;
 
     MUTEX_LOCK(raop_ntp->run_mutex);
-    if (raop_ntp->running || !raop_ntp->joined) {
+    if (raop_ntp->running || raop_ntp->joined != 1) {
         MUTEX_UNLOCK(raop_ntp->run_mutex);
         return;
     }
@@ -886,6 +901,7 @@ raop_ntp_start(raop_ntp_t *raop_ntp, unsigned short *timing_lport)
     }
     //use_ipv6 = 0;
     if (raop_ntp_init_socket(raop_ntp, use_ipv6) < 0) {
+        *timing_lport = 0;
         logger_log(raop_ntp->logger, LOGGER_ERR, "raop_ntp initializing timing socket failed");
         MUTEX_UNLOCK(raop_ntp->run_mutex);
         return;
@@ -897,6 +913,13 @@ raop_ntp_start(raop_ntp_t *raop_ntp, unsigned short *timing_lport)
     raop_ntp->joined = 0;
     
     THREAD_CREATE(raop_ntp->thread, raop_ntp_thread, raop_ntp);
+    if (!raop_ntp->thread) {
+        raop_ntp->running = 0;
+        raop_ntp->joined = 1;
+        *timing_lport = 0;
+        raop_ntp_close_socket(raop_ntp);
+        logger_log(raop_ntp->logger, LOGGER_ERR, "raop_ntp could not create thread");
+    }
     MUTEX_UNLOCK(raop_ntp->run_mutex);
 }
 
@@ -904,14 +927,12 @@ void
 raop_ntp_stop(raop_ntp_t *raop_ntp)
 {
     assert(raop_ntp);
-
-    /* Check that we are running and thread is not
-     * joined (should never be while still running) */
     MUTEX_LOCK(raop_ntp->run_mutex);
-    if (!raop_ntp->running || raop_ntp->joined) {
+    if (raop_ntp->joined || pthread_equal(pthread_self(), raop_ntp->thread)) {
         MUTEX_UNLOCK(raop_ntp->run_mutex);
         return;
     }
+    raop_ntp->joined = THREAD_JOINING;
     raop_ntp->running = 0;
     MUTEX_UNLOCK(raop_ntp->run_mutex);
 
@@ -922,15 +943,7 @@ raop_ntp_stop(raop_ntp_t *raop_ntp)
     MUTEX_UNLOCK(raop_ntp->wait_mutex);
 
     THREAD_JOIN(raop_ntp->thread);
-
-    if (raop_ntp->ntp_session != NULL) {
-        kernel_timestamp_session_destroy(raop_ntp->ntp_session);
-        raop_ntp->ntp_session = NULL;
-        raop_ntp->tsock = -1; 
-    } else if (raop_ntp->tsock != -1) {
-        CLOSESOCKET(raop_ntp->tsock);
-        raop_ntp->tsock = -1;
-    }
+    raop_ntp_close_socket(raop_ntp);
 
     logger_log(raop_ntp->logger, LOGGER_DEBUG, "raop_ntp stopped time thread");
 
